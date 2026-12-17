@@ -43,6 +43,7 @@ export class Loop {
 	 * window, which is exactly when a tick is slowest and a race most likely.
 	 */
 	async runNow(): Promise<void> {
+		if (this.stopped) return;
 		this.host.clearTimeout(this.timer);
 		this.timer = undefined;
 		await this.tick();
@@ -73,4 +74,15 @@ export class Loop {
 			});
 		return this.running;
 	}
+}
+
+/** Use wall time for resume detection because the monotonic clock can pause
+ * during sleep. Ignore a backwards clock adjustment. */
+export function resumed(previous: number, now: number): boolean {
+	return now - previous > 2500;
+}
+
+/** Aim for two seconds between starts, without overlapping slow SSH probes. */
+export function nextDelay(healthy: boolean, interval: number, elapsed: number): number {
+	return healthy ? interval : Math.max(0, 2000 - elapsed);
 }

@@ -30,53 +30,52 @@ export function sshTarget(): SshTarget | undefined {
  * as the resolve starts, and a workspace whose file lives on the remote may not
  * have listed its folders yet. The file's URI carries the same authority.
  */
-function remoteFolder(): vscode.Uri | undefined {
+export function remoteFolder(): vscode.Uri | undefined {
 	const folder = vscode.workspace.workspaceFolders?.find(f => f.uri.scheme === 'vscode-remote')?.uri;
 	const file = vscode.workspace.workspaceFile;
 	return folder ?? (file?.scheme === 'vscode-remote' ? file : undefined);
 }
 
-/**
- * Round-trips this window's own remote channel.
- *
- * `workspace.fs` travels the exact connection VS Code uses, so the answer is
- * about this window by construction. That is the whole reason not to identify
- * an ssh process: a pid has to be guessed, and guessing picks another window's
- * tunnel when several are open to the same host.
- *
- * A dropped connection refuses rather than hangs — the `vscode-remote://`
- * provider is unregistered, so the call comes back at once with `Unavailable`.
- * Silence means something else: a remote that is loaded, whose extension host is
- * briefly unresponsive. VS Code says as much in its own log, and reading that as
- * a disconnect reloads windows that were working. So a timeout is `unknown`, not
- * `unhealthy`.
- *
- * A first connection still resolving is silence too, not a refusal: the provider
- * joins every activation on `getRawEnvironment()`, so the call waits for the
- * resolve to conclude. That is what makes activating on the resolve safe.
- */
-export async function checkHealth(timeoutMs: number): Promise<Health> {
-	const target = remoteFolder();
-	if (!target) {
-		return 'unhealthy';
+/** VS Code cannot cancel stat. Keep one outstanding request and collect late
+ * replies, even when a dozen checks have elapsed during a stuck resolve. */
+export class Channel {
+	private pending: { reply?: Health; wake?: (result: Health) => void } | undefined;
+
+	/** A new resolver has its own channel. A late reply from the old one
+	 * must neither validate nor block the new connection. */
+	reset(): void {
+		this.pending = undefined;
 	}
 
-	let timer: NodeJS.Timeout | undefined;
-	const timeout = new Promise<Health>(resolve => {
-		timer = setTimeout(() => resolve('unknown'), timeoutMs);
-	});
+	async check(timeoutMs: number): Promise<Health> {
+		const target = remoteFolder();
+		if (!target) return 'unknown';
+		if (!this.pending) {
+			const request: NonNullable<Channel['pending']> = {};
+			const done = (reply: Health) => {
+				request.reply = reply;
+				request.wake?.(reply);
+			};
+			Promise.resolve(vscode.workspace.fs.stat(target)).then(
+				() => done('healthy'),
+				(err: unknown) => done(healthFromError(err instanceof vscode.FileSystemError ? err.code : undefined)),
+			);
+			this.pending = request;
+		}
 
-	const stat = Promise.resolve(vscode.workspace.fs.stat(target)).then(
-		() => 'healthy' as const,
-		// Every workspace.fs failure arrives as a FileSystemError, so the class
-		// says nothing; only the code separates a reply from silence.
-		(err: unknown) => healthFromError(err instanceof vscode.FileSystemError ? err.code : undefined),
-	);
-
-	try {
-		return await Promise.race([stat, timeout]);
-	} finally {
-		clearTimeout(timer);
+		const request = this.pending;
+		let timer: NodeJS.Timeout | undefined;
+		try {
+			const result = request.reply ?? await new Promise<Health>(resolve => {
+				request.wake = resolve;
+				timer = setTimeout(() => resolve('timeout'), timeoutMs);
+			});
+			if (result !== 'timeout') this.pending = undefined;
+			return result;
+		} finally {
+			delete request.wake;
+			clearTimeout(timer);
+		}
 	}
 }
 

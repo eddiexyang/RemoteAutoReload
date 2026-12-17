@@ -27,7 +27,17 @@ export function statusFor(state: State, host: string): StatusText {
 		case 'healthy':
 			return { text: `$(check) ${host}`, tooltip: `Connected to ${host}.` };
 
+		case 'waiting':
+			return {
+				text: `$(sync~spin) Waiting for ${host}`,
+				tooltip: `Waiting for the remote filesystem. SSH check in ${state.remaining}s unless the session progresses.`,
+			};
+
 		case 'degraded':
+			if (state.offline) return {
+				text: `$(sync~spin) Waiting for SSH to ${host}`,
+				tooltip: `SSH probe failed. Retrying automatically (check ${state.ticks}).`,
+			};
 			return {
 				text: `$(sync~spin) Reconnecting to ${host}`,
 				tooltip:

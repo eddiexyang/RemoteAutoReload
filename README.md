@@ -46,9 +46,9 @@ All machine-scoped: a workspace you open cannot change them.
 
 | Setting | Default | |
 |---|---|---|
-| `pollIntervalMs` | `5000` | How often to check. |
-| `graceTicks` | `12` | Failed checks to wait out before reloading. Counted in checks, not seconds, so sleeping through them does not skip them. |
-| `healthTimeoutMs` | `10000` | A slower check is inconclusive, not failed — a dead channel refuses at once, so a slow one means a busy remote. |
+| `pollIntervalMs` | `5000` | Polling interval while healthy. |
+| `graceTicks` | `12` | Grace checks for a previously connected window returning filesystem refusals without an explicit SSH failure. |
+| `healthTimeoutMs` | `10000` | Maximum sample wait in ms, capped at 1000 ms while watching for progress. A pending request is reused. |
 | `hostProbeTimeoutMs` | `8000` | Cap on the host probe. |
 | `reloadWhenDirty` | `true` | Reload even with unsaved editors — VS Code backs them up before a reload and restores them after. Set to `false` to be asked first, which is the right call if `files.hotExit` is `off`. |
 | `promptBeforeReload` | `false` | Always ask, even with nothing unsaved. |
@@ -67,44 +67,30 @@ To reload by hand, use VS Code's own **Developer: Reload Window**.
 
 Nothing, while things work.
 
-When the connection drops, a status item appears — `Reconnecting to <host>` —
-and its tooltip says the window will reload itself, so the error dialog can be
-left alone. Once the host answers, the window reloads and both go away.
-
-A measured run, with the host taken away and given back:
-
-```
-00:47:15  Watching myhost
-00:47:23  host still unreachable, not spending the one resolve attempt
-          ← host comes back at 00:47:32
-00:47:42  host reachable, reloading
-00:47:53  Watching myhost
-```
-
-Eleven seconds from "the host is back" to a working window, and the error dialog
-goes with the reload. No clicks.
-
-Unsaved editors do not hold this up: the reload keeps the window, so VS Code
-restores them from its backups. Set `reloadWhenDirty` to `false` to be asked
-first instead — it then asks **once**, and dismissing means no until you run
-**Resume Watching This Window**.
+During an outage the status bar distinguishes waiting for the filesystem,
+waiting for SSH, and reloading. Select it for the log.
 
 ## How it decides
 
-Every few seconds, in Remote-SSH windows only:
+1. Check the window's own remote filesystem. A reply clears the retry history.
+   Focus changes and a timer gap after sleep trigger an immediate check.
+2. Read new lines from this window's current Remote-SSH output log locally.
+   Match the exact authority. A resolver error or server exit bypasses the
+   grace period. A new resolve or a startup milestone resets the silence timer.
+   Log format changes or missing logs leave the filesystem fallback active.
+3. Allow 10 seconds of startup silence, doubling on successive reloads up to
+   360 seconds so a slow setup can finish. Explicit failures always bypass this
+   allowance. After a successful connection, allow 45 seconds of silence for
+   a busy filesystem. Explicit filesystem refusals use the grace setting.
+4. Probe SSH before a reload. During recovery, checks start every two seconds
+   or when the previous check finishes, whichever is later. Probes never overlap.
+   A failed SSH check keeps the window open. A reply from the filesystem or
+   new connection progress during the SSH probe cancels a stale reload.
+5. Respect pause, confirmation and unsaved editor preferences. If a reload
+   fails, keep checking without a retry limit. The retry count is stored per
+   workspace and authority. No log content is stored.
 
-1. **Is this window's channel answering?** Asked via `workspace.fs`, which
-   travels the same connection VS Code uses — no process scraping, so several
-   windows on one host never confuse each other.
-2. **Has it failed long enough?** VS Code retries on its own for up to three
-   hours and is good at it, so a window that *was* connected waits out
-   `graceTicks` first. A window whose very first connection failed does not wait:
-   VS Code treats that as fatal and never retries.
-3. **Is the host actually up?** A reload spends the one connection attempt VS
-   Code will not retry, so it is not spent on a host that cannot answer.
-4. **Would a reload cost anything?** Normally no — the window survives it and VS
-   Code restores unsaved editors from its backups. With `reloadWhenDirty` off,
-   unsaved changes turn the reload into a question instead.
+stead.
 
 ## Troubleshooting
 
@@ -117,9 +103,9 @@ Check the log first: **RemoteAutoReload: Show Log**. It opens with
 | `no remote folder open` | Nothing to probe. Open your folder. |
 | No log lines at all | It never activated — check it is enabled. |
 | Reconnected, but the dialog is still there | `window.dialogStyle` is still `native`. See [Setup](#setup). |
-| `host still unreachable` but ssh works for you | The probe cannot answer a passphrase prompt. Add the key to your agent, or set `hostProbeCommand`. |
+| `SSH unreachable` but ssh works for you | The probe cannot answer a passphrase prompt. Add the key to your agent, or set `hostProbeCommand`. |
 | Reloads into the same error | The probe proves sshd answers, not that the VS Code server will start. Kill it on the remote (`pkill -f vscode-server`) and let it reinstall. |
-| Waits too long or too little | Roughly `(graceTicks + 1) × pollIntervalMs` — about a minute by default. |
+| Waits too long or too little | Check the status tooltip for the current wait reason and the log for Remote-SSH progress. |
 
 ## Relationship to Remreload
 

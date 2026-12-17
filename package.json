@@ -2,7 +2,7 @@
 	"name": "remote-auto-reload",
 	"displayName": "RemoteAutoReload",
 	"description": "Reloads a Remote-SSH window once its host is reachable again, so you stop clicking Retry after every VPN drop, sleep, and network change.",
-	"version": "0.3.1",
+	"version": "0.3.2",
 	"publisher": "codeslake",
 	"license": "MIT",
 	"icon": "icon.png",
@@ -73,21 +73,21 @@
 					"default": 5000,
 					"minimum": 1000,
 					"scope": "machine",
-					"description": "How often to check the remote connection, in milliseconds."
+					"description": "Polling interval while healthy, in milliseconds. During recovery checks start every two seconds or after the previous check finishes."
 				},
 				"remoteAutoReload.graceTicks": {
 					"type": "number",
 					"default": 12,
 					"minimum": 0,
 					"scope": "machine",
-					"markdownDescription": "How many consecutive failed checks to wait out before a reload is considered; the reload comes on the next one. VS Code retries on its own for up to 3 hours, so a short outage usually heals without a reload, and this grace period is what stops a self-healing window from being reloaded out from under you. Counted in checks rather than elapsed time so that a laptop which merely slept through the grace period does not skip it."
+					"markdownDescription": "For a previously connected window with no explicit SSH failure, how many consecutive refused checks to wait out before a reload is considered; the reload comes on the next one. VS Code retries on its own for up to 3 hours, so a short outage usually heals without a reload, and this grace period is what stops a self-healing window from being reloaded out from under you. Counted in checks rather than elapsed time so that a laptop which merely slept through the grace period does not skip it."
 				},
 				"remoteAutoReload.healthTimeoutMs": {
 					"type": "number",
 					"default": 10000,
 					"minimum": 250,
 					"scope": "machine",
-					"description": "How long a health check may take before it counts as inconclusive, in milliseconds. A dropped connection refuses at once, so a check that merely runs long means the remote is loaded, not gone — that is held, never counted toward a reload."
+					"description": "Maximum wait for a filesystem reply per check, in milliseconds. Each sample is capped at one second. Pending requests are reused until a reply arrives or the connection exits."
 				},
 				"remoteAutoReload.hostProbeTimeoutMs": {
 					"type": "number",

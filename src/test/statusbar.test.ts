@@ -59,3 +59,8 @@ test('every state names the host, so several windows are tellable apart', () => 
 		assert.match(statusFor(state, HOST).text, new RegExp(HOST), `${state.kind} names the host`);
 	}
 });
+
+test('distinguish a slow filesystem from a failed SSH probe', () => {
+	assert.match(statusFor({ kind: 'waiting', everConnected: false, remaining: 7 }, HOST).tooltip, /7s/);
+	assert.match(statusFor({ kind: 'degraded', everConnected: false, ticks: 3, offline: true }, HOST).text, /SSH/);
+});

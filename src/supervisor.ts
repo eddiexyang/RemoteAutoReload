@@ -5,19 +5,12 @@
  * so the policy can be exercised without a window, a network, or a clock.
  */
 
-/**
- * Result of asking "is this window's remote channel answering?".
- *
- * `unknown` is the answer that matters most in practice: a busy remote is slow,
- * not gone, and reading slowness as a disconnect reloads working windows. A
- * genuine disconnect refuses immediately, because the provider is unregistered;
- * only a live-but-loaded remote leaves the question hanging.
- */
-export type Health = 'healthy' | 'unhealthy' | 'unknown';
+export type Health = 'healthy' | 'unhealthy' | 'timeout' | 'unknown';
 
 export type State =
 	/** Nothing observed yet. A window may be connected or may have never resolved. */
 	| { kind: 'starting' }
+	| { kind: 'waiting'; remaining: number; everConnected: boolean }
 	/** The remote channel answered on the last tick. */
 	| { kind: 'healthy' }
 	/**
@@ -27,7 +20,7 @@ export type State =
 	 * means its very first resolve failed. VS Code treats that as fatal and never
 	 * retries, so there is nothing to wait for.
 	 */
-	| { kind: 'degraded'; ticks: number; everConnected: boolean }
+	| { kind: 'degraded'; ticks: number; everConnected: boolean; offline?: boolean }
 	/** A reload or a prompt has been issued. Terminal: nothing is issued twice. */
 	| { kind: 'reloadPending' }
 	/**
@@ -52,6 +45,9 @@ export interface Probes {
 	 * A rejection means "cannot tell", which is neither healthy nor unhealthy.
 	 */
 	health(): Promise<Health>;
+	session?(): { failed: boolean; remaining: number };
+	/** Recheck after SSH returns, before committing to a reload. */
+	recoveredOrProgressing?(): Promise<boolean>;
 	/**
 	 * Whether the SSH host answers right now.
 	 * A rejection means "cannot confirm", which is treated as unreachable.
@@ -121,7 +117,8 @@ export async function tick(state: State, probes: Probes, config: Config): Promis
 	}
 
 	const health = await probes.health().catch(() => 'unknown' as const);
-	if (health === 'unknown') {
+	const session = probes.session?.();
+	if (health === 'unknown' && !session?.failed && (!session || session.remaining > 0)) {
 		// Neither answer is safe to assume: 'healthy' would clear a real outage,
 		// 'unhealthy' would march a working window toward a reload.
 		return unchanged('no answer either way, holding state');
@@ -133,6 +130,7 @@ export async function tick(state: State, probes: Probes, config: Config): Promis
 		switch (state.kind) {
 			case 'healthy':
 				return unchanged();
+			case 'waiting':
 			case 'starting':
 				return { state: { kind: 'healthy' }, action: { kind: 'none' } };
 			case 'degraded':
@@ -146,25 +144,21 @@ export async function tick(state: State, probes: Probes, config: Config): Promis
 		return unchanged();
 	}
 
-	// A window that has answered at least once is one VS Code will keep trying to
-	// reconnect, patiently and well, so the grace period is worth spending. A
-	// window that never answered failed its first resolve, which VS Code makes
-	// fatal and never retries: nothing to wait for.
-	//
-	// A refusal here cannot be a first connection still on its way. Until the
-	// resolve concludes, VS Code parks every `vscode-remote` file call on it (the
-	// provider joins `getRawEnvironment()`), so an in-flight resolve reads as
-	// 'unknown' above and never reaches this line.
-	//
-	// The error dialog is not what this races: it is already up by the time the
-	// resolve has failed. `window.dialogStyle: custom` is what lets the reload
-	// clear it. See the README.
-	//
-	// `starting` means the very first observation is already unhealthy, so this
-	// window never connected at all. Anything else got here from `healthy`.
-	const everConnected = state.kind === 'degraded' ? state.everConnected : state.kind !== 'starting';
+	const everConnected = state.kind === 'degraded' || state.kind === 'waiting'
+		? state.everConnected : state.kind === 'healthy';
+	const silent = health === 'timeout' || health === 'unknown';
+	if (silent && !session?.failed && (!session || session.remaining > 0)) {
+		if (!session) return unchanged();
+		const remaining = Math.ceil(session.remaining / 1000);
+		return {
+			state: { kind: 'waiting', remaining, everConnected },
+			action: { kind: 'none' },
+			note: `waiting for remote filesystem, ${remaining}s until SSH check`,
+		};
+	}
+
 	const ticks = (state.kind === 'degraded' ? state.ticks : 0) + 1;
-	if (everConnected && ticks <= config.graceTicks) {
+	if (!session?.failed && !silent && everConnected && ticks <= config.graceTicks) {
 		return {
 			state: { kind: 'degraded', ticks, everConnected },
 			action: { kind: 'none' },
@@ -177,10 +171,14 @@ export async function tick(state: State, probes: Probes, config: Config): Promis
 	const reachable = await probes.hostReachable().catch(() => false);
 	if (!reachable) {
 		return {
-			state: { kind: 'degraded', ticks, everConnected },
+			state: { kind: 'degraded', ticks, everConnected, offline: true },
 			action: { kind: 'none' },
-			note: 'host still unreachable, not spending the one resolve attempt',
+			note: 'SSH unreachable, retrying',
 		};
+	}
+
+	if (await probes.recoveredOrProgressing?.()) {
+		return unchanged('remote replied or a new connection is progressing, cancelling reload');
 	}
 
 	if (!config.reloadWhenDirty && probes.isDirty()) {

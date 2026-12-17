@@ -100,13 +100,7 @@ test('a window that never connected does not wait out the grace period', async (
 	assert.deepEqual(state, { kind: 'reloadPending' } satisfies State);
 });
 
-test('a first connection still in flight is held, however long it takes', async () => {
-	// The extension is activated on onResolveRemoteAuthority, so it is alive for
-	// the whole resolve. While the resolve runs, VS Code parks every
-	// `vscode-remote` file call on the connection (the provider joins
-	// `getRawEnvironment()`), so the probe times out: 'unknown', not a refusal.
-	// Measured successful resolves run to 314s, so this must hold indefinitely
-	// rather than race a clock.
+test('unclassified errors without a session clock are inconclusive', async () => {
 	const { probes: p, calls } = countingProbes({ health: 'unknown' });
 
 	const inFlight = await run(INITIAL, p, 100);
@@ -358,4 +352,44 @@ test('graceTicks 0 reloads on the first unhealthy observation', async () => {
 	const { actions } = await run(CONNECTED, probes({ health: 'unhealthy' }), 3, config);
 
 	assert.equal(actions[0]?.kind, 'reload');
+});
+
+test('explicit SSH exit bypasses startup and reconnect grace but never a working channel', async () => {
+	for (const from of [INITIAL, CONNECTED]) {
+		for (const health of ['healthy', 'timeout', 'unknown', 'unhealthy'] as const) {
+			const p = { ...probes({ health }), session: () => ({ failed: true, remaining: 360000 }) };
+			const out = await tick(from, p, CONFIG);
+			assert.equal(out.action.kind, health === 'healthy' ? 'none' : 'reload');
+		}
+	}
+});
+
+test('a stalled filesystem recovers on the first reachable check after a long outage', async () => {
+	let reachable = false;
+	let remaining = 1;
+	const p = {
+		...probes({ health: 'timeout', hostReachable: async () => reachable }),
+		session: () => ({ failed: false, remaining }),
+	};
+	const waiting = await tick(INITIAL, p, CONFIG);
+	assert.equal(waiting.state.kind, 'waiting');
+	remaining = 0;
+	const offline = await run(waiting.state, p, 500);
+	assert.equal(reloads(offline.actions).length, 0);
+	reachable = true;
+	assert.equal((await tick(offline.state, p, CONFIG)).action.kind, 'reload');
+});
+
+test('a new connection during the SSH probe vetoes a stale reload', async () => {
+	const p = { ...probes({ health: 'timeout' }), session: () => ({ failed: true, remaining: 0 }),
+		recoveredOrProgressing: async () => true };
+	assert.equal((await tick(INITIAL, p, CONFIG)).action.kind, 'none');
+});
+
+test('a timeout retry respects dirty editors, pauses and outstanding prompts', async () => {
+	const p = { ...probes({ health: 'timeout', dirty: true }), session: () => ({ failed: false, remaining: 0 }) };
+	const out = await tick(INITIAL, p, CONFIG);
+	assert.deepEqual(out.action, { kind: 'prompt', reason: 'dirty' });
+	assert.equal((await tick(out.state, p, CONFIG)).action.kind, 'none');
+	assert.equal((await tick(applyCommand(INITIAL, 'pause'), p, CONFIG)).action.kind, 'none');
 });

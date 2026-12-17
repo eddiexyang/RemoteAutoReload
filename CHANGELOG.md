@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2
+
+- Recover from stalled Remote-SSH initialization after sleep. Follow resolver
+  progress in the current window and retry when SSH is reachable.
+- Recheck after wake and focus, keep retrying after a failed reload, and
+  cancel a reload if the remote responds during the host probe.
+- Show separate filesystem and SSH wait states.
+
 ## 0.3.1
 
 **Fixed: a `.code-workspace` window whose first connection failed was never

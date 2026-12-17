@@ -27,3 +27,8 @@ test('an unrecognised or absent code decides nothing', () => {
 		assert.equal(healthFromError(code), 'unknown', `${String(code)} must not decide either way`);
 	}
 });
+
+test('the timer result is distinct from a filesystem error code', () => {
+	assert.equal(healthFromError('Timeout'), 'unknown');
+	assert.equal(healthFromError('Unknown'), 'unhealthy');
+});

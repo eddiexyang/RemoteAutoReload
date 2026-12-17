@@ -10,8 +10,9 @@
 
 import * as vscode from 'vscode';
 import { INITIAL, applyCommand, tick, type Command, type Config, type State } from './supervisor';
-import { checkHealth, checkHostReachable, isDirty, sshTarget } from './probes';
-import { Loop } from './loop';
+import { Channel, remoteFolder, checkHostReachable, isDirty, sshTarget } from './probes';
+import { Loop, nextDelay, resumed } from './loop';
+import { SessionLog, Watchdog } from './session';
 import { isVisible, statusFor } from './statusbar';
 import { removedSettingWarning } from './migration';
 import type { SshTarget } from './authority';
@@ -38,15 +39,29 @@ class Watcher {
 	private lastNote: string | undefined;
 	private disposed = false;
 	private readonly loop: Loop;
+	private readonly channel = new Channel();
+	private readonly session: SessionLog;
+	private readonly watchdog: Watchdog;
+	private readonly retryKey: string;
+	private started = 0;
+	private revision = 0;
+	private wakeTimer: NodeJS.Timeout | undefined;
+	private reloadStarted = 0;
 
 	constructor(
 		private readonly target: SshTarget,
 		private readonly log: vscode.LogOutputChannel,
 		private readonly status: vscode.StatusBarItem,
+		private readonly context: vscode.ExtensionContext,
 	) {
+		const authority = remoteFolder()!.authority;
+		this.session = new SessionLog(context.logUri.fsPath, authority);
+		this.retryKey = 'retries:' + authority;
+		this.watchdog = new Watchdog(Date.now(), context.workspaceState.get<number>(this.retryKey, 0));
 		this.loop = new Loop({
 			run: () => this.run(),
-			delayMs: () => settings().pollIntervalMs,
+			delayMs: () => nextDelay(this.state.kind === 'healthy' || this.state.kind === 'idle',
+				settings().pollIntervalMs, Date.now() - this.started),
 			// An unexpected failure is reported and the loop carries on. Going
 			// quiet here would look exactly like a healthy window.
 			onError: err => this.log.error(`Check failed: ${String(err)}`),
@@ -59,17 +74,33 @@ class Watcher {
 		this.log.info(`Watching ${this.target.label}`);
 		this.render();
 		this.loop.start();
+		let previous = Date.now();
+		this.wakeTimer = setInterval(() => {
+			const now = Date.now();
+			if (resumed(previous, now)) {
+				this.log.info('Timer gap, checking connection after resume');
+				void this.checkNow();
+			}
+			previous = now;
+		}, 1000);
+		this.context.subscriptions.push(vscode.window.onDidChangeWindowState(e => {
+			if (e.focused) void this.checkNow();
+		}));
 	}
 
 	dispose(): void {
 		this.disposed = true;
+		clearInterval(this.wakeTimer);
 		this.loop.stop();
 	}
 
 	/** Applies a user command and reports the resulting state. */
 	command(command: Command): void {
+		this.revision++;
+		this.reloadStarted = 0;
 		this.state = applyCommand(this.state, command);
 		this.log.info(`${command} -> ${this.state.kind}`);
+		if (command === 'resume') void this.checkNow();
 		this.render();
 	}
 
@@ -83,23 +114,56 @@ class Watcher {
 			return;
 		}
 
+		this.started = Date.now();
+		if (this.state.kind === 'idle') return;
+		const revision = this.revision;
+		if (this.reloadStarted && this.started - this.reloadStarted >= 10_000) {
+			this.log.warn('Reload did not close this window, retrying');
+			this.state = INITIAL;
+			this.reloadStarted = 0;
+		}
 		const config = settings();
+		const observe = async () => {
+			const signal = await this.session.read();
+			if (signal === 'failed') this.channel.reset();
+			if (signal !== 'silent') this.log.info(`Remote-SSH: ${signal}`);
+			this.watchdog.observe(signal, Date.now());
+			return signal;
+		};
+		await observe();
+		let answered = false;
 		const outcome = await tick(
 			this.state,
 			{
-				health: () => checkHealth(config.healthTimeoutMs),
+				health: async () => {
+					const result = await this.channel.check(Math.min(config.healthTimeoutMs,
+						this.watchdog.status(Date.now()).failed ? 250 : 1000));
+					answered = result === 'healthy';
+					if (!answered) await observe();
+					return result;
+				},
+				session: () => this.watchdog.status(Date.now()),
 				hostReachable: () =>
 					checkHostReachable(this.target, config.hostProbeTimeoutMs, config.hostProbeCommand),
+				recoveredOrProgressing: async () => {
+					answered = await this.channel.check(250) === 'healthy';
+					return answered || await observe() === 'progress';
+				},
 				isDirty,
 			},
 			config.policy,
 		);
 
-		if (this.disposed) {
-			return;
+		if (this.disposed || revision !== this.revision) return;
+		if (answered) {
+			if (this.state.kind !== 'healthy') this.log.info('Remote filesystem responded');
+			if (this.watchdog.retries) void this.saveRetries(0);
+			this.watchdog.recovered(Date.now());
+			this.reloadStarted = 0;
+			this.state = { kind: 'healthy' };
+		} else {
+			this.state = outcome.state;
 		}
-
-		this.state = outcome.state;
 		// Log a note the first time it is said, then stay quiet while it repeats.
 		// Keying on the note rather than the state kind is what makes an outage
 		// visibly count up: a window stuck at "unhealthy 1/13" reads as a dead
@@ -116,13 +180,49 @@ class Watcher {
 			case 'none':
 				break;
 			case 'reload':
-				this.log.info('Reloading window');
-				await vscode.commands.executeCommand('workbench.action.reloadWindow');
+				await this.reload();
 				break;
 			case 'prompt':
-				this.ask(outcome.action.reason).catch(err => this.log.error(`Prompt failed: ${String(err)}`));
+				this.ask(outcome.action.reason).catch(err => {
+					this.log.error(`Prompt failed: ${String(err)}`);
+					if (this.state === outcome.state) this.state = INITIAL;
+				});
 				break;
 		}
+	}
+
+	private async saveRetries(n: number): Promise<void> {
+		try {
+			await this.context.workspaceState.update(this.retryKey, n || undefined);
+		} catch (err) {
+			this.log.warn(`Could not persist retry count: ${String(err)}`);
+		}
+	}
+
+	private async reload(): Promise<void> {
+		const pending = this.state;
+		if (pending.kind !== 'reloadPending' || this.disposed) return;
+		this.reloadStarted = Date.now();
+		let timeout: NodeJS.Timeout | undefined;
+		try {
+			await Promise.race([
+				this.saveRetries(Math.min(6, this.watchdog.retries + 1)),
+				new Promise<void>(resolve => { timeout = setTimeout(resolve, 1000); }),
+			]);
+		} finally {
+			clearTimeout(timeout);
+		}
+		if (this.disposed || this.state !== pending) return;
+		this.log.info('Reloading window');
+		// A blocked reload command must not stop monitoring indefinitely.
+		void Promise.resolve(vscode.commands.executeCommand('workbench.action.reloadWindow')).catch(err => {
+			this.log.error(`Reload failed: ${String(err)}`);
+			if (this.state === pending) {
+				this.reloadStarted = 0;
+				this.state = INITIAL;
+				void this.checkNow();
+			}
+		});
 	}
 
 	/**
@@ -131,6 +231,7 @@ class Watcher {
 	 * triggered could not be dismissed and accepting it discarded unsaved work.
 	 */
 	private async ask(reason: 'dirty' | 'configured'): Promise<void> {
+		const pending = this.state;
 		const detail =
 			reason === 'dirty'
 				? 'Reloading is the way back, but this window has unsaved changes and reloading discards them.'
@@ -142,15 +243,22 @@ class Watcher {
 			'Not Now',
 		);
 
-		if (this.disposed) {
-			return;
-		}
+		if (this.disposed || this.state !== pending) return;
 
 		if (choice === 'Save All and Reload') {
-			await vscode.workspace.saveAll();
+			if (!await vscode.workspace.saveAll()) {
+				this.command('decline');
+				return;
+			}
 		}
 		if (choice === 'Reload Window' || choice === 'Save All and Reload') {
-			await vscode.commands.executeCommand('workbench.action.reloadWindow');
+			if (this.state !== pending) return;
+			const config = settings();
+			if (!await checkHostReachable(this.target, config.hostProbeTimeoutMs, config.hostProbeCommand)) {
+				if (this.state === pending) this.state = INITIAL;
+				return;
+			}
+			if (this.state === pending) await this.reload();
 			return;
 		}
 
@@ -223,7 +331,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
 	const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
 	status.command = `${SECTION}.showLog`;
-	const watcher = new Watcher(target, log, status);
+	const watcher = new Watcher(target, log, status, context);
 	context.subscriptions.push(status, { dispose: () => watcher.dispose() });
 
 	context.subscriptions.push(

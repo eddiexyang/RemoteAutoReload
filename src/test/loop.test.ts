@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Loop, type LoopHost } from '../loop';
+import { Loop, nextDelay, resumed, type LoopHost } from '../loop';
 
 /** A hand-cranked clock: timers fire only when the test says so. */
 function harness(run: () => Promise<void>) {
@@ -124,4 +124,25 @@ test('a tick that fails while stopping does not resurrect the loop', async () =>
 	await h.advance(0);
 
 	assert.equal(h.pendingCount(), 0, 'a settling tick must not schedule past stop()');
+});
+
+test('wake and focus trigger an immediate check without leaving a second timer', async () => {
+	let calls = 0;
+	const h = harness(async () => { calls++; });
+	const loop = new Loop(h.host);
+	loop.start();
+	assert.equal(resumed(0, 1000), false);
+	assert.equal(resumed(1000, 35000), true);
+	await loop.runNow();
+	assert.equal(calls, 1);
+	assert.equal(h.pendingCount(), 1);
+	loop.stop();
+	await loop.runNow();
+	assert.equal(calls, 1);
+});
+
+test('offline polling includes probe time and never queues overlapping probes', () => {
+	assert.equal(nextDelay(true, 5000, 50), 5000);
+	assert.equal(nextDelay(false, 5000, 400), 1600);
+	assert.equal(nextDelay(false, 5000, 8000), 0);
 });
